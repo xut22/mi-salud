@@ -4,7 +4,7 @@ App web ligera (PWA) para llevar tu salud: pastillas diarias, citas médicas, ex
 
 - Sin dependencias ni build: HTML + CSS + JavaScript.
 - Funciona sin conexión y se instala en el teléfono como app.
-- Los datos se guardan **solo en el dispositivo** (IndexedDB). Nada se envía a un servidor, salvo los nombres de medicamentos cuando revisas interacciones (consulta a openFDA).
+- Los datos se guardan en el dispositivo (IndexedDB) y, **si inicias sesión**, se copian a una base privada en Supabase. Sin sesión, nada se envía a un servidor, salvo los nombres de medicamentos cuando revisas interacciones (consulta a openFDA).
 
 ## Probarla en la computadora
 
@@ -43,6 +43,8 @@ index.html            Estructura
 css/styles.css        Estilos (claro/oscuro automático)
 js/app.js             Vistas, formularios y lógica
 js/db.js              Almacenamiento local (IndexedDB)
+js/sync.js            Copia en la nube (Supabase), opcional
+supabase.sql          Tabla, reglas y bucket que usa la nube
 js/interactions.js    Revisión de interacciones (openFDA)
 sw.js                 Modo sin conexión (sube VERSION al cambiar archivos)
 manifest.webmanifest  Datos para instalar la app

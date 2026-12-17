@@ -1,6 +1,6 @@
 // Service worker: la app funciona sin conexión. Sube VERSION al publicar cambios.
-const VERSION = 'mi-salud-v3';
-const ASSETS = ['./', 'index.html', 'css/styles.css', 'js/app.js', 'js/db.js', 'js/interactions.js',
+const VERSION = 'mi-salud-v4';
+const ASSETS = ['./', 'index.html', 'css/styles.css', 'js/app.js', 'js/db.js', 'js/sync.js', 'js/interactions.js',
   'manifest.webmanifest', 'icons/icon.svg', 'icons/icon-192.png', 'icons/icon-512.png', 'icons/icon-maskable-512.png'];
 
 self.addEventListener('install', (e) => {

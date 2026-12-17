@@ -1,4 +1,5 @@
 import { db, STORES } from './db.js';
+import { cloud, login, logout, resetSync, startSync, syncNow } from './sync.js';
 import { checkInteractions, dailyMedLink, medlineLink } from './interactions.js';
 
 /* =========================================================
@@ -41,6 +42,7 @@ const P = {
   left: '<path d="m15 18-6-6 6-6"/>',
   right: '<path d="m9 18 6-6-6-6"/>',
   box: '<path d="M21 8 12 3 3 8v8l9 5 9-5z"/><path d="m3 8 9 5 9-5M12 13v8"/>',
+  cloud: '<path d="M17.5 19H7a5 5 0 1 1 1-9.9A6 6 0 0 1 19.5 11a4 4 0 0 1-2 8z"/>',
   file: '<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6M8 13h8M8 17h5"/>',
 };
 const icon = (n, s = 22) => `<svg class="ic" width="${s}" height="${s}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${P[n]}</svg>`;
@@ -72,10 +74,15 @@ const hist = { q: '', days: 30, limit: 30 };
 const cal = { month: new Date(new Date().getFullYear(), new Date().getMonth(), 1), sel: today() };
 
 async function load() {
-  const [meds, doses, citas, exams, doctors, profile, prefs] = await Promise.all([
-    db.all('meds'), db.all('doses'), db.all('appointments'), db.all('exams'), db.all('doctors'),
-    db.get('settings', 'profile'), db.get('settings', 'prefs'),
-  ]);
+  let data, rev;
+  do { // si algo se guarda mientras se lee, se vuelve a leer
+    rev = db.rev;
+    data = await Promise.all([
+      db.all('meds'), db.all('doses'), db.all('appointments'), db.all('exams'), db.all('doctors'),
+      db.get('settings', 'profile'), db.get('settings', 'prefs'),
+    ]);
+  } while (rev !== db.rev);
+  const [meds, doses, citas, exams, doctors, profile, prefs] = data;
   Object.assign(S, { meds, doses: new Map(doses.map((d) => [d.id, d])), citas, exams, doctors, profile: profile || {}, prefs: prefs || {} });
   // La primera vez, arma el catálogo con los doctores ya usados en citas, pastillas y exámenes.
   if (!S.prefs.docsSeeded) {
@@ -269,7 +276,12 @@ const VIEWS = {
       alerts.push(`<button class="alert info" data-act="edit-exam" data-id="${e.id}">${icon('flask')}<div><strong>¿Ya tienes los resultados de ${esc(e.name)}?</strong><p>Agrégalos o sube una foto del reporte.</p></div></button>`);
     }
     const hasData = S.meds.length + S.citas.length + S.exams.length > 0;
-    if (hasData && (!S.prefs.lastBackup || Date.now() - S.prefs.lastBackup > 30 * 864e5)) {
+    if (cloud.expired) {
+      alerts.unshift(`<button class="alert warn" data-act="cloud">${icon('cloud')}<div><strong>Vuelve a entrar a tu nube</strong><p>Tu sesión venció y tus cambios no se están copiando.</p></div></button>`);
+    } else if (cloud.on && cloud.last && Date.now() - cloud.last > 3 * 864e5) {
+      alerts.unshift(`<button class="alert warn" data-act="cloud">${icon('cloud')}<div><strong>Hace ${Math.floor((Date.now() - cloud.last) / 864e5)} días que no se copia a la nube</strong><p>Toca para ver qué pasa.</p></div></button>`);
+    }
+    if (hasData && !cloud.on && !cloud.expired && (!S.prefs.lastBackup || Date.now() - S.prefs.lastBackup > 30 * 864e5)) {
       alerts.push(`<button class="alert info" data-act="backup">${icon('file')}<div><strong>Haz un respaldo</strong><p>Tus datos viven solo en este dispositivo. Exporta una copia de vez en cuando.</p></div></button>`);
     }
     if (hasData && !S.profile.allergies && !S.profile.blood) {
@@ -523,6 +535,7 @@ function closeSheet(silent) {
   const root = $('#sheet');
   root.hidden = true; root.innerHTML = '';
   document.body.style.overflow = '';
+  if (stale) { stale = false; render(); }
 }
 const field = (label, input, hint) => `<div class="field"><label>${label}</label>${input}${hint ? `<p class="hint">${hint}</p>` : ''}</div>`;
 const actions = (isNew) => `<div class="actions">${!isNew ? '<button type="button" class="btn ghost danger" data-act="del">Eliminar</button>' : ''}<button class="btn primary" type="submit">Guardar</button></div>`;
@@ -933,14 +946,15 @@ function settingsSheet() {
     <div class="actions"><button class="btn primary" type="submit">Guardar ficha</button></div></form>
     <hr class="divider">
     <div class="btn-list">
+      <button class="btn" data-act="cloud">${icon('cloud')} ${cloud.on ? 'Copia en la nube activada ✓' : 'Guardar mis datos en la nube'}</button>
       <button class="btn" data-act="summary">${icon('file')} Resumen para el doctor (imprimir / PDF)</button>
       <button class="btn" data-act="ics">${icon('cal')} Agregar citas y pastillas a mi calendario</button>
       <button class="btn" data-act="notify">${icon('alert')} ${notifyOn ? 'Recordatorios activados ✓' : 'Activar recordatorios en este dispositivo'}</button>
       <button class="btn" data-act="backup">${icon('box')} Exportar respaldo${S.prefs.lastBackup ? ` <span class="muted" style="font-weight:400">(último: ${fmtDate(ymd(new Date(S.prefs.lastBackup)))})</span>` : ''}</button>
       <label class="btn file-btn">${icon('file')} Importar respaldo<input type="file" id="importIn" accept="application/json,.json" hidden></label>
-      <button class="btn ghost danger" data-act="wipe">Borrar todos los datos</button>
+      <button class="btn ghost danger" data-act="wipe">Borrar todos los datos${cloud.on ? ' (también en la nube)' : ''}</button>
     </div>
-    <p class="hint" style="text-align:center;margin-top:16px">Tus datos se guardan solo en este dispositivo. Nada se envía a internet,<br>excepto los nombres de medicamentos al revisar interacciones.</p>`, (root) => {
+    <p class="hint" style="text-align:center;margin-top:16px">${cloud.on ? 'Tus datos se guardan en este dispositivo y en tu nube privada.<br>' : 'Tus datos se guardan solo en este dispositivo.<br>'}Al revisar interacciones se consultan los nombres de tus medicamentos en internet.</p>`, (root) => {
     $('#f', root).onsubmit = async (e) => {
       e.preventDefault();
       const fd = new FormData(e.target);
@@ -960,10 +974,65 @@ function settingsSheet() {
       catch (err) { toast('Archivo no válido: ' + err.message); }
     };
     ctx.onDelete = async () => {
-      for (const s of STORES) await db.clear(s);
+      await clearAll();
       await load(); closeSheet(); toast('Datos borrados'); render();
     };
   });
+}
+
+async function clearAll() {
+  const inCloud = cloud.on;
+  for (const s of STORES) await db.clear(s, inCloud);
+  if (!inCloud) resetSync();
+}
+
+/* ---------- Copia en la nube ---------- */
+async function cloudStatus() {
+  const n = await cloud.pending();
+  const last = cloud.last ? `${fmtDate(localDT(new Date(cloud.last)), { day: 'numeric', month: 'short' })}, ${localDT(new Date(cloud.last)).slice(11)}` : 'todavía no';
+  if (cloud.busy) return `<div class="alert info">${icon('cloud')}<div><strong>Sincronizando…</strong><p>Puedes seguir usando la app.</p></div></div>`;
+  if (cloud.error) return `<div class="alert warn">${icon('alert')}<div><strong>${esc(cloud.error)}</strong><p>Tus datos están a salvo en este dispositivo${n ? ` (${plural(n, 'cambio')} por subir)` : ''}. Se reintentará solo.</p><p>Última copia: ${last}</p></div></div>`;
+  return `<div class="alert ok">${icon('check')}<div><strong>${n ? `${plural(n, 'cambio')} por subir` : 'Todo está guardado en la nube'}</strong><p>Última copia: ${last}</p></div></div>`;
+}
+async function drawCloud() { const html = await cloudStatus(), box = $('#cloudOut'); if (box) box.innerHTML = html; }
+function cloudSheet() {
+  if (cloud.on) {
+    sheet('Copia en la nube', `<p class="muted" style="margin:0">Conectado como <strong>${esc(cloud.email)}</strong></p>
+      <div id="cloudOut"></div>
+      <p class="hint">Se guarda solo cada vez que haces un cambio y hay internet.</p>
+      <div class="btn-list" style="margin-top:14px"><button class="btn" data-act="sync">${icon('cloud')} Sincronizar ahora</button>
+      <button class="btn ghost danger" data-act="logout">Cerrar sesión en este dispositivo</button></div>`, drawCloud);
+    return;
+  }
+  sheet('Guardar en la nube', `<form id="f" class="form">
+    <p class="muted" style="margin:0">Entra con el correo y la contraseña que creaste para Mi Salud. Tus pastillas, citas, exámenes, fotos y ficha médica se copiarán a tu base de datos privada.</p>
+    ${field('Correo', '<input type="email" name="email" required autocomplete="username">')}
+    ${field('Contraseña', '<input type="password" name="password" required autocomplete="current-password">')}
+    <p id="loginErr" class="hint" role="alert" style="color:var(--danger);margin:0"></p>
+    <div class="actions"><button class="btn primary" type="submit">Entrar</button></div></form>`, (root) => {
+    const f = $('#f', root);
+    f.onsubmit = async (e) => {
+      e.preventDefault();
+      const btn = $('[type=submit]', f), fd = new FormData(f);
+      btn.disabled = true; btn.textContent = 'Entrando…'; $('#loginErr', root).textContent = '';
+      try {
+        await login(val(fd, 'email'), fd.get('password'));
+        if (f.isConnected) { const p = syncNow(); cloudSheet(); await p; } else syncNow();
+      } catch (err) {
+        if (!f.isConnected) return;
+        $('#loginErr', root).textContent = err.message;
+        btn.disabled = false; btn.textContent = 'Entrar';
+      }
+    };
+  });
+}
+let stale = false; // llegaron datos nuevos mientras había un formulario abierto
+async function onSynced(changed) {
+  if (changed) {
+    await load();
+    if ($('#sheet').hidden && document.activeElement?.id !== 'histQ') render(); else stale = true;
+  }
+  drawCloud();
 }
 
 const blobToDataURL = (b) => new Promise((r, j) => { const fr = new FileReader(); fr.onload = () => r(fr.result); fr.onerror = j; fr.readAsDataURL(b); });
@@ -982,7 +1051,7 @@ async function exportBackup() {
 async function importBackup(file) {
   const data = JSON.parse(await file.text());
   if (data.app !== 'mi-salud') throw new Error('no es un respaldo de Mi Salud');
-  for (const s of STORES) await db.clear(s);
+  await clearAll();
   for (const s of ['meds', 'doses', 'appointments', 'exams', 'doctors', 'settings']) for (const r of data[s] || []) await db.put(s, r);
   for (const f of data.files || []) await db.put('files', { id: f.id, name: f.name, type: f.type, blob: await (await fetch(f.data)).blob() });
   await load();
@@ -1103,6 +1172,9 @@ document.addEventListener('click', async (e) => {
     case 'summary': summarySheet(); break;
     case 'print': window.print(); break;
     case 'backup': exportBackup(); break;
+    case 'cloud': cloudSheet(); break;
+    case 'sync': { const p = syncNow(); drawCloud(); await p; drawCloud(); break; }
+    case 'logout': await logout(); closeSheet(); toast('Sesión cerrada. Tus datos siguen en este dispositivo'); render(); break;
     case 'notify': enableNotify(); break;
   }
 });
@@ -1126,6 +1198,7 @@ $('#fab').innerHTML = icon('plus', 26);
 
 await load();
 render();
+startSync(onSynced);
 setInterval(() => { checkReminders(); if (tab === 'hoy' && $('#sheet').hidden) render(); }, 60000);
 checkReminders();
 document.addEventListener('visibilitychange', () => { if (!document.hidden && $('#sheet').hidden) render(); });
