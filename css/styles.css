@@ -255,6 +255,34 @@ textarea { min-height: 84px; resize: vertical; }
 .legend i { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--cita); margin-right: 5px; }
 .legend i.exam { background: var(--exam); }
 
+/* ---------- Días, historial y doctores ---------- */
+.strip { display: grid; grid-template-columns: repeat(7, 1fr); gap: 4px; margin: 2px 0 12px; }
+.strip .cal-day { aspect-ratio: auto; padding: 7px 0 5px; gap: 2px; }
+.strip small { font-size: .7rem; font-weight: 600; opacity: .75; }
+.dots i.full { background: var(--ok); }
+.dots i.part { background: var(--warn); }
+.dots i.none { background: none; border: 1.5px solid var(--muted); }
+.cal-day.sel .dots i.none { background: none; border-color: var(--on-accent); }
+.seg { display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; gap: 4px; padding: 4px; margin: 4px 0 12px; border-radius: 14px; background: var(--line); }
+.seg button { border: 0; border-radius: 10px; padding: 9px; background: none; font-weight: 600; font-size: .9rem; color: var(--muted); cursor: pointer; }
+.seg button[aria-pressed="true"] { background: var(--card); color: var(--text); }
+#histQ { background: var(--card); }
+.filters { display: flex; gap: 8px; margin: 10px 0 0; }
+button.chip { border: 0; cursor: pointer; padding: 7px 12px; font-size: .82rem; }
+.filters .chip:not(.accent) { background: var(--card); }
+.picks:empty { display: none; }
+.picks .chip { max-width: 100%; overflow: hidden; text-overflow: ellipsis; display: block; }
+.doc-icon { background: var(--cita-soft); color: var(--cita); }
+.day-row { width: 100%; display: flex; gap: 12px; align-items: flex-start; text-align: left; padding: 10px 0; border: 0; background: none; cursor: pointer; }
+.list li + li .day-row { border-top: 1px solid var(--line); }
+.day-row b { width: 92px; flex: none; font-size: .88rem; }
+.day-row .line { display: block; font-size: .9rem; }
+.day-row .miss { color: var(--warn); }
+.day-row > .ic { color: var(--muted); align-self: center; }
+.kv { display: flex; justify-content: space-between; gap: 16px; padding: 7px 0; border-bottom: 1px solid var(--line); font-size: .92rem; }
+.kv span { color: var(--muted); flex: none; }
+.kv b { text-align: right; }
+
 /* ---------- Toast ---------- */
 #toast {
   position: fixed; left: 50%; bottom: calc(150px + env(safe-area-inset-bottom)); transform: translateX(-50%); z-index: 40;

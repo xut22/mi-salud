@@ -28,9 +28,9 @@ Necesita servirse por **HTTPS** (requisito de las PWA). Opciones gratis: GitHub 
 
 | Sección | Qué hace |
 |---|---|
-| **Hoy** | Tomas del día con check, medicamentos "según necesidad", alertas (pocas pastillas, resultados pendientes, respaldo), próximos eventos y % de cumplimiento de 7 días. |
-| **Pastillas** | Nombre, dosis, horarios, días, fechas inicio/fin, recetada o no (doctor y cita), inventario con aviso de reabastecer, notas. |
-| **Citas** | Doctor, especialidad, fecha, lugar, preguntas para el doctor, resumen, indicaciones, próximos pasos, adjuntos, pastillas y exámenes ordenados en la cita. |
+| **Hoy** | Tomas del día con check, días anteriores (ver y corregir), medicamentos "según necesidad", alertas (pocas pastillas, resultados pendientes, respaldo), próximos eventos y % de cumplimiento de 7 días. |
+| **Pastillas** | Nombre, dosis, horarios, días, fechas inicio/fin, recetada o no (doctor y cita), inventario con aviso de reabastecer, notas. **Historial**: buscar por pastilla, cuándo se tomó, por cuánto tiempo y % de cumplimiento. |
+| **Citas** | Doctor, especialidad, fecha, lugar, preguntas para el doctor, resumen, indicaciones, próximos pasos, adjuntos, pastillas y exámenes ordenados en la cita. **Doctores**: catálogo que llena especialidad y lugar al crear una cita. |
 | **Exámenes** | Estado (programado / esperando / con resultados), resultados en texto, fotos y PDF (las fotos se comprimen). |
 | **Calendario** | Vista mensual con citas y exámenes; exporta a tu calendario (.ics) con alarmas, incluso recordatorios diarios de pastillas. |
 | **Interacciones** | Compara tus medicamentos activos con las etiquetas oficiales de la FDA (openFDA): menciones directas, misma clase terapéutica y principio activo duplicado. |

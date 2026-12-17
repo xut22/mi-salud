@@ -1,7 +1,7 @@
 // Capa mínima sobre IndexedDB. Todo se guarda solo en este dispositivo.
 const DB_NAME = 'misalud';
-const DB_VERSION = 1;
-export const STORES = ['meds', 'doses', 'appointments', 'exams', 'files', 'settings'];
+const DB_VERSION = 2;
+export const STORES = ['meds', 'doses', 'appointments', 'exams', 'doctors', 'files', 'settings'];
 
 let dbPromise;
 function open() {
@@ -12,7 +12,10 @@ function open() {
         const db = req.result;
         for (const s of STORES) if (!db.objectStoreNames.contains(s)) db.createObjectStore(s, { keyPath: 'id' });
       };
-      req.onsuccess = () => resolve(req.result);
+      req.onsuccess = () => {
+        req.result.onversionchange = () => req.result.close(); // no bloquear futuras actualizaciones
+        resolve(req.result);
+      };
       req.onerror = () => reject(req.error);
     });
   }

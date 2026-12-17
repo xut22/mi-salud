@@ -18,6 +18,9 @@ const fmtDate = (s, o = { day: 'numeric', month: 'short', year: 'numeric' }) => 
 const fmtLong = (s) => parseYmd(s).toLocaleDateString('es', { weekday: 'long', day: 'numeric', month: 'long' });
 const fmtTime = (dt) => (dt && dt.length > 10 ? dt.slice(11, 16) : '');
 const DAYS = ['D', 'L', 'M', 'X', 'J', 'V', 'S'];
+const norm = (x) => String(x ?? '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/[.,]/g, ' ').replace(/\s+/g, ' ').trim();
+const yesterday = () => ymd(addDays(new Date(), -1));
+const plural = (n, w) => `${n} ${w}${n === 1 ? '' : 's'}`;
 const upsert = (arr, rec) => { const i = arr.findIndex((x) => x.id === rec.id); i < 0 ? arr.push(rec) : (arr[i] = rec); };
 
 const P = {
@@ -33,6 +36,8 @@ const P = {
   clip: '<path d="m21.4 11-9.2 9.2a6 6 0 0 1-8.5-8.5l8.6-8.5a4 4 0 0 1 5.7 5.6l-8.6 8.6a2 2 0 0 1-2.8-2.8l8.5-8.5"/>',
   alert: '<path d="M12 9v4M12 17h.01"/><path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/>',
   shield: '<path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="m9 12 2 2 4-4"/>',
+  clock: '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>',
+  phone: '<path d="M21 16.5v3a2 2 0 0 1-2.2 2A18 18 0 0 1 2.5 5.2 2 2 0 0 1 4.5 3h3a1 1 0 0 1 1 .8l.9 3.6a1 1 0 0 1-.3 1L7.5 10a14 14 0 0 0 6.5 6.5l1.6-1.6a1 1 0 0 1 1-.3l3.6.9a1 1 0 0 1 .8 1z"/>',
   left: '<path d="m15 18-6-6 6-6"/>',
   right: '<path d="m9 18 6-6-6-6"/>',
   box: '<path d="M21 8 12 3 3 8v8l9 5 9-5z"/><path d="m3 8 9 5 9-5M12 13v8"/>',
@@ -55,38 +60,121 @@ function download(name, content, type) {
 /* =========================================================
    Estado
    ========================================================= */
-const S = { meds: [], doses: new Map(), citas: [], exams: [], profile: {}, prefs: {} };
+const S = { meds: [], doses: new Map(), citas: [], exams: [], doctors: [], profile: {}, prefs: {} };
 const TABS = [
   ['hoy', 'Hoy', 'home'], ['meds', 'Pastillas', 'pill'], ['citas', 'Citas', 'steth'],
   ['exams', 'Exámenes', 'flask'], ['cal', 'Calendario', 'cal'],
 ];
 let tab = TABS.some((t) => t[0] === location.hash.slice(1)) ? location.hash.slice(1) : 'hoy';
+const sub = { meds: 'list', citas: 'list' }; // sección visible dentro de Pastillas y Citas
+let day = null; // día que se ve en "Hoy" (null = hoy)
+const hist = { q: '', days: 30, limit: 30 };
 const cal = { month: new Date(new Date().getFullYear(), new Date().getMonth(), 1), sel: today() };
 
 async function load() {
-  const [meds, doses, citas, exams, profile, prefs] = await Promise.all([
-    db.all('meds'), db.all('doses'), db.all('appointments'), db.all('exams'),
+  const [meds, doses, citas, exams, doctors, profile, prefs] = await Promise.all([
+    db.all('meds'), db.all('doses'), db.all('appointments'), db.all('exams'), db.all('doctors'),
     db.get('settings', 'profile'), db.get('settings', 'prefs'),
   ]);
-  Object.assign(S, { meds, doses: new Map(doses.map((d) => [d.id, d])), citas, exams, profile: profile || {}, prefs: prefs || {} });
+  Object.assign(S, { meds, doses: new Map(doses.map((d) => [d.id, d])), citas, exams, doctors, profile: profile || {}, prefs: prefs || {} });
+  // La primera vez, arma el catálogo con los doctores ya usados en citas, pastillas y exámenes.
+  if (!S.prefs.docsSeeded) {
+    for (const c of [...citas].sort((a, b) => b.datetime.localeCompare(a.datetime))) await ensureDoctor(c.doctor, c);
+    for (const m of meds) await ensureDoctor(m.doctor);
+    for (const e of exams) await ensureDoctor(e.orderedBy);
+    await savePrefs({ docsSeeded: true });
+  }
 }
 const savePrefs = (p) => { S.prefs = { ...S.prefs, ...p, id: 'prefs' }; return db.put('settings', S.prefs); };
 
 /* ---------- Medicamentos y tomas ---------- */
 const isCurrent = (m, d = today()) => m.active && (!m.startDate || m.startDate <= d) && (!m.endDate || m.endDate >= d);
-const medsFor = (d) => S.meds.filter((m) => isCurrent(m, d) && (!m.days?.length || m.days.includes(parseYmd(d).getDay())));
+// m.past guarda los horarios anteriores ({ until, times, days, active }) para que el historial no cambie al editar.
+const schedOn = (m, d) => (m.past || []).find((p) => p.until >= d) || m;
+/** Horarios que tocaban ese día; [] = según necesidad; null = no tocaba. */
+function dueOn(m, d) {
+  const s = schedOn(m, d);
+  if (!s.active || (m.startDate && m.startDate > d) || (m.endDate && m.endDate < d)) return null;
+  if (s.days?.length && !s.days.includes(parseYmd(d).getDay())) return null;
+  return s.times || [];
+}
+const isPrn = (x) => x.time.startsWith('prn');
+const logTime = (x) => (isPrn(x) ? x.time.slice(4, 9) : x.time);
+const prnMeds = (d) => S.meds.filter((m) => dueOn(m, d)?.length === 0);
+/** Tomas del día: las programadas más las registradas (aunque el horario haya cambiado después). */
 function dosesFor(d) {
-  const out = [];
-  for (const m of medsFor(d)) for (const time of m.times || []) {
-    const id = `${m.id}|${d}|${time}`;
-    out.push({ id, m, time, taken: S.doses.has(id) });
+  const out = [], logs = [...S.doses.values()].filter((x) => x.date === d && !isPrn(x));
+  for (const m of S.meds) {
+    const times = new Set([...(dueOn(m, d) || []), ...logs.filter((x) => x.medId === m.id).map((x) => x.time)]);
+    for (const time of times) {
+      const id = `${m.id}|${d}|${time}`;
+      out.push({ id, m, time, log: S.doses.get(id), taken: S.doses.has(id) });
+    }
   }
   return out.sort((a, b) => a.time.localeCompare(b.time) || a.m.name.localeCompare(b.m.name));
 }
+const logsOf = (m) => [...S.doses.values()].filter((x) => x.medId === m.id).sort((a, b) => (a.date + logTime(a)).localeCompare(b.date + logTime(b)));
+/** Desde cuándo hay registro en la app: antes de eso no se cuentan tomas como omitidas. */
+function trackedFrom(m, logs = logsOf(m)) {
+  const created = m.createdAt || logs[0]?.date || (m.updatedAt ? ymd(new Date(m.updatedAt)) : today());
+  return logs[0] && logs[0].date < created ? logs[0].date : created;
+}
+/** Registro día por día de una pastilla, del más reciente al más antiguo. */
+function medDays(m, from = '') {
+  const logs = logsOf(m), byDate = {}, t = today(), out = [];
+  for (const l of logs) (byDate[l.date] ||= []).push(l);
+  const tracked = trackedFrom(m, logs), start = from > tracked ? from : tracked;
+  for (let d = new Date(), k = t; k >= start; d = addDays(d, -1), k = ymd(d)) {
+    const items = (byDate[k] || []).map((log) => ({ time: logTime(log), log }));
+    if (k < t) for (const time of dueOn(m, k) || []) if (!items.some((i) => i.log && !isPrn(i.log) && i.time === time)) items.push({ time });
+    if (items.length) out.push({ date: k, items: items.sort((a, b) => a.time.localeCompare(b.time)) });
+  }
+  return out;
+}
+function medStats(days) {
+  let taken = 0, exp = 0, ok = 0;
+  const t = today();
+  for (const d of days) for (const i of d.items) {
+    if (i.log) taken++;
+    if (d.date === t || (i.log && isPrn(i.log))) continue; // hoy aún no termina
+    exp++; if (i.log) ok++;
+  }
+  return { taken, exp, ok, pct: exp ? Math.round((ok * 100) / exp) : null };
+}
+const daysBetween = (a, b) => Math.round((parseYmd(b) - parseYmd(a)) / 864e5) + 1;
+function durText(n) {
+  if (n < 60) return plural(n, 'día');
+  const months = Math.round(n / 30.44), y = Math.floor(months / 12), r = months % 12;
+  const ms = r ? `${r} mes${r > 1 ? 'es' : ''}` : '';
+  return [y ? plural(y, 'año') : '', ms].filter(Boolean).join(' y ');
+}
+/** Por cuánto tiempo se ha tomado. */
+function usage(m) {
+  const logs = logsOf(m), t = today();
+  const start = m.startDate || trackedFrom(m, logs);
+  if (start > t) return { text: `Empieza el ${fmtDate(start)}`, start };
+  const ends = [];
+  if (m.endDate && m.endDate < t) ends.push(m.endDate);
+  if (!m.active) ends.push([...(m.past || [])].reverse().find((p) => p.active)?.until || logs.at(-1)?.date);
+  const end = ends.filter(Boolean).sort()[0];
+  if (!m.active && !end) return { text: `Desde el ${fmtDate(start)} · suspendida`, start };
+  const last = end ? (end < start ? start : end) : t;
+  const dur = durText(daysBetween(start, last));
+  return { text: end ? `${fmtDate(start)} – ${fmtDate(last)} · ${dur}` : `Desde el ${fmtDate(start)} · ${dur}`, start, end: end && last, dur };
+}
+/** Hora en que se marcó, solo si fue el mismo día y con diferencia apreciable. */
+function markedAt(log) {
+  if (!log?.takenAt || isPrn(log)) return '';
+  const dt = localDT(new Date(log.takenAt)), hm = dt.slice(11);
+  if (dt.slice(0, 10) !== log.date) return '';
+  const min = (x) => { const [h, m] = x.split(':').map(Number); return h * 60 + m; };
+  return Math.abs(min(hm) - min(log.time)) > 15 ? hm : '';
+}
 const prnLogs = (m, d) => [...S.doses.values()].filter((x) => x.medId === m.id && x.date === d && x.time.startsWith('prn'));
 function adherence(days = 7) {
+  const from = ymd(addDays(new Date(), -days));
   let exp = 0, ok = 0;
-  for (let i = 1; i <= days; i++) for (const x of dosesFor(ymd(addDays(new Date(), -i)))) { exp++; if (x.taken) ok++; }
+  for (const m of S.meds) { const s = medStats(medDays(m, from)); exp += s.exp; ok += s.ok; }
   return exp ? Math.round((ok * 100) / exp) : null;
 }
 function lowStock(m) {
@@ -111,11 +199,24 @@ async function toggleDose(id) {
   if (hasStock) await db.put('meds', m);
   render();
 }
-async function logPrn(medId) {
-  const id = `${medId}|${today()}|prn-${nowHM()}-${Math.random().toString(36).slice(2, 6)}`;
-  await toggleDose(id);
+async function logPrn(medId, date = today(), time = nowHM()) {
+  await toggleDose(`${medId}|${date}|prn-${time}-${Math.random().toString(36).slice(2, 6)}`);
   toast('Toma registrada');
 }
+
+/* ---------- Catálogo de doctores ---------- */
+const SPECIALTIES = ['Medicina general', 'Medicina interna', 'Alergología', 'Cardiología', 'Cirugía general', 'Dermatología', 'Endocrinología', 'Fisioterapia', 'Gastroenterología', 'Geriatría', 'Ginecología', 'Hematología', 'Infectología', 'Nefrología', 'Neumología', 'Neurología', 'Nutrición', 'Odontología', 'Oftalmología', 'Oncología', 'Ortopedia', 'Otorrinolaringología', 'Pediatría', 'Psicología', 'Psiquiatría', 'Reumatología', 'Urología'];
+const findDoctor = (name) => S.doctors.find((d) => norm(d.name) === norm(name));
+/** Agrega el doctor al catálogo si no existe; si existe, solo completa lo que falte. */
+async function ensureDoctor(name, info = {}) {
+  if (!norm(name)) return;
+  const d = findDoctor(name);
+  const rec = d ? { ...d } : { id: uid(), name: name.trim(), specialty: '', place: '', phone: '', notes: '' };
+  for (const k of ['specialty', 'place']) rec[k] ||= info[k] || '';
+  if (d && rec.specialty === d.specialty && rec.place === d.place) return;
+  await db.put('doctors', rec); upsert(S.doctors, rec);
+}
+const citasOf = (d) => S.citas.filter((c) => norm(c.doctor) === norm(d.name)).sort((a, b) => b.datetime.localeCompare(a.datetime));
 
 /* ---------- Eventos (citas + exámenes) ---------- */
 function events() {
@@ -148,12 +249,14 @@ const empty = (ic, text, act, label) => `<div class="empty">${icon(ic, 40)}<p>${
    ========================================================= */
 const VIEWS = {
   hoy() {
-    const t = today(), hm = nowHM();
+    const now = today(), t = day || now, past = t < now, hm = nowHM();
     const doses = dosesFor(t);
-    const prn = medsFor(t).filter((m) => !m.times?.length);
+    const prn = prnMeds(t);
+    const extra = S.meds.filter((m) => !prn.includes(m) && prnLogs(m, t).length); // ya no es "según necesidad", pero hay registro
     const taken = doses.filter((d) => d.taken).length;
     const name = (S.profile.name || '').split(' ')[0];
-    let h = `<section class="hello"><p class="muted cap">${fmtLong(t)}</p><h2>Hola${name ? ', ' + esc(name) : ''}</h2></section>`;
+    let h = `<section class="hello"><p class="muted cap">${fmtLong(t)}</p><h2>${past ? (t === yesterday() ? 'Ayer' : fmtDate(t)) : `Hola${name ? ', ' + esc(name) : ''}`}</h2></section>`;
+    h += dayStrip(t);
 
     // Alertas
     const alerts = [];
@@ -174,28 +277,37 @@ const VIEWS = {
     }
 
     // Tomas de hoy
-    h += `<section class="card"><div class="section-title" style="margin:0"><h3>Tomas de hoy</h3>${doses.length ? `<span>${taken}/${doses.length}</span>` : ''}</div>`;
+    h += `<section class="card"><div class="section-title" style="margin:0"><h3>${past ? 'Tomas de este día' : 'Tomas de hoy'}</h3>${doses.length ? `<span>${taken}/${doses.length}</span>` : ''}</div>`;
     if (doses.length) {
       h += `<div class="progress"><i style="width:${Math.round((taken * 100) / doses.length)}%"></i></div><ul class="list">`;
       for (const d of doses) {
-        h += `<li class="dose ${d.taken ? 'done' : ''} ${d.time < hm ? 'late' : ''}">
+        h += `<li class="dose ${d.taken ? 'done' : ''} ${past || d.time < hm ? 'late' : ''}">
           <button class="check" data-act="take" data-id="${d.id}" aria-pressed="${d.taken}" aria-label="Marcar ${esc(d.m.name)} ${d.time}">${icon('check', 18)}</button>
-          <div class="grow"><strong>${esc(d.m.name)}</strong>${d.m.dose ? `<span class="muted">${esc(d.m.dose)}${d.m.notes ? ' · ' + esc(d.m.notes) : ''}</span>` : ''}</div>
+          <div class="grow"><strong>${esc(d.m.name)}</strong><span class="muted">${[esc(d.m.dose), d.m.dose && esc(d.m.notes), markedAt(d.log) && `marcada a las ${markedAt(d.log)}`].filter(Boolean).join(' · ')}</span></div>
           <time>${d.time}</time></li>`;
       }
       h += '</ul>';
-    } else if (!prn.length) {
+    } else if (past && !prn.length && !extra.length) {
+      h += '<p class="muted" style="margin:8px 0 4px">No hay tomas registradas ni programadas este día.</p>';
+    } else if (!prn.length && !extra.length) {
       h += `<p class="muted" style="margin:8px 0 4px">No tienes tomas programadas para hoy.</p><button class="btn ghost sm" data-act="new-med">${icon('plus', 16)} Agregar pastilla</button>`;
     }
-    if (prn.length) {
+    if (prn.length || extra.length) {
       h += `<p class="hint" style="margin-top:12px">Según necesidad</p><ul class="list">`;
-      for (const m of prn) {
-        const n = prnLogs(m, t).length;
-        h += `<li class="dose"><div class="pill-icon" style="width:34px;height:34px">${icon('pill', 18)}</div><div class="grow"><strong>${esc(m.name)}</strong><span class="muted">${n ? `Hoy: ${n} toma${n > 1 ? 's' : ''}` : esc(m.dose || '')}</span></div><button class="btn ghost sm" data-act="prn" data-id="${m.id}">Tomé una</button></li>`;
+      for (const m of [...prn, ...extra]) {
+        const logs = prnLogs(m, t).sort((a, b) => a.time.localeCompare(b.time));
+        h += `<li class="dose"><div class="pill-icon" style="width:34px;height:34px">${icon('pill', 18)}</div><div class="grow"><strong>${esc(m.name)}</strong>${logs.length
+          ? `<div class="chips">${logs.map((l) => `<button class="chip ok" data-act="rm-prn" data-id="${l.id}" aria-label="Quitar toma de las ${logTime(l)}">${logTime(l)} ${icon('x', 12)}</button>`).join('')}</div>`
+          : `<span class="muted">${esc(m.dose || '')}</span>`}</div>${prn.includes(m) ? `<button class="btn ghost sm" data-act="prn" data-id="${m.id}">Tomé una</button>` : ''}</li>`;
       }
       h += '</ul>';
     }
     h += '</section>';
+    if (past) {
+      h += '<p class="hint" style="margin:8px 2px">¿Se te olvidó marcar alguna? Toca el círculo para corregirlo.</p>';
+      h += events().filter((e) => e.dt.slice(0, 10) === t).map((e) => eventCard(e)).join('');
+      return h + '<button class="btn ghost block" data-act="day" style="margin-top:12px">Volver a hoy</button>';
+    }
     h += alerts.join('');
 
     const up = events().filter((e) => e.dt >= nowDT.slice(0, 10)).slice(0, 3);
@@ -204,16 +316,18 @@ const VIEWS = {
 
     const adh = adherence();
     if (adh != null) {
-      h += `<div class="stats"><div class="card stat"><b>${adh}%</b><span>Tomas cumplidas (últimos 7 días)</span></div>
+      h += `<div class="stats"><button class="card stat" data-act="open-hist"><span class="grow"><b>${adh}%</b><span>Tomas cumplidas (últimos 7 días) · ver historial</span></span></button>
         <div class="card stat"><b>${S.meds.filter((m) => isCurrent(m)).length}</b><span>Medicamentos activos</span></div></div>`;
     }
     return h;
   },
 
   meds() {
+    if (sub.meds === 'hist') return histView();
+    const seg = segment('meds');
     const current = S.meds.filter((m) => isCurrent(m)).sort((a, b) => a.name.localeCompare(b.name));
     const other = S.meds.filter((m) => !isCurrent(m)).sort((a, b) => a.name.localeCompare(b.name));
-    if (!S.meds.length) return empty('pill', 'Aún no registras medicamentos.<br>Agrega los que tomas, con o sin receta.', 'new-med', 'Agregar pastilla');
+    if (!S.meds.length) return seg + empty('pill', 'Aún no registras medicamentos.<br>Agrega los que tomas, con o sin receta.', 'new-med', 'Agregar pastilla');
     const card = (m) => {
       const chips = [];
       chips.push(m.times?.length ? m.times.map((t) => `<span class="chip accent">${t}</span>`).join('') : '<span class="chip">Según necesidad</span>');
@@ -224,7 +338,7 @@ const VIEWS = {
       return `<button class="card" data-act="edit-med" data-id="${m.id}"><div class="pill-icon">${icon('pill')}</div>
         <div class="grow"><strong>${esc(m.name)}</strong>${m.dose ? `<span class="muted">${esc(m.dose)}</span>` : ''}<div class="chips">${chips.join('')}</div></div></button>`;
     };
-    let h = '';
+    let h = seg;
     if (current.length >= 2) {
       h += `<button class="alert info" data-act="interactions">${icon('shield')}<div><strong>Revisar interacciones</strong><p>Compara tus ${current.length} medicamentos activos con información oficial (FDA).</p></div></button>`;
     }
@@ -235,11 +349,13 @@ const VIEWS = {
   },
 
   citas() {
-    if (!S.citas.length) return empty('steth', 'Registra tus citas y guarda el resumen<br>de lo que te dijo el doctor.', 'new-cita', 'Agregar cita');
+    if (sub.citas === 'docs') return doctorsView();
+    const seg = segment('citas');
+    if (!S.citas.length) return seg + empty('steth', 'Registra tus citas y guarda el resumen<br>de lo que te dijo el doctor.', 'new-cita', 'Agregar cita');
     const now = localDT(new Date());
     const ev = events().filter((e) => e.kind === 'cita');
     const up = ev.filter((e) => e.dt >= now), past = ev.filter((e) => e.dt < now).reverse();
-    let h = `<div class="section-title"><h3>Próximas</h3><span>${up.length}</span></div>`;
+    let h = seg + `<div class="section-title"><h3>Próximas</h3><span>${up.length}</span></div>`;
     h += up.length ? up.map((e) => eventCard(e)).join('') : '<p class="muted" style="margin:6px 2px">No hay citas próximas.</p>';
     if (past.length) h += `<div class="section-title"><h3>Anteriores</h3><span>${past.length}</span></div>` + past.map((e) => eventCard(e, true)).join('');
     return h;
@@ -275,14 +391,103 @@ const VIEWS = {
     }
     h += `</div><div class="legend"><span><i></i>Cita</span><span><i class="exam"></i>Examen</span></div></div>`;
     const sel = byDay[cal.sel] || [];
-    const medsDay = dosesFor(cal.sel).length;
+    const dd = dosesFor(cal.sel), medsDay = dd.length, isPast = cal.sel <= t;
+    const prnN = [...S.doses.values()].filter((x) => x.date === cal.sel && isPrn(x)).length;
     h += `<div class="section-title"><h3 class="cap">${fmtLong(cal.sel)}</h3></div>`;
     h += sel.length ? sel.map((e) => eventCard(e, e.dt < localDT(new Date()))).join('') : '<p class="muted" style="margin:6px 2px">Nada programado este día.</p>';
-    if (medsDay) h += `<p class="hint">${medsDay} toma${medsDay > 1 ? 's' : ''} de medicamento programada${medsDay > 1 ? 's' : ''}.</p>`;
+    if (isPast && (medsDay || prnN)) {
+      const txt = [medsDay && `${dd.filter((x) => x.taken).length} de ${medsDay} tomadas`, prnN && `${prnN} según necesidad`].filter(Boolean).join(' · ');
+      h += `<button class="card" data-act="day" data-day="${cal.sel}"><div class="pill-icon">${icon('pill')}</div><div class="grow"><strong>Pastillas de este día</strong><span class="muted">${txt}</span></div>${icon('right', 18)}</button>`;
+    } else if (medsDay) h += `<p class="hint">${medsDay} toma${medsDay > 1 ? 's' : ''} de medicamento programada${medsDay > 1 ? 's' : ''}.</p>`;
     h += `<hr class="divider"><button class="btn ghost block" data-act="ics">${icon('cal', 18)} Agregar a mi calendario del teléfono</button>`;
     return h;
   },
 };
+
+/* ---------- Partes de las vistas ---------- */
+const SEGS = { meds: [['list', 'Mis pastillas'], ['hist', 'Historial']], citas: [['list', 'Citas'], ['docs', 'Doctores']] };
+const segment = (k) => `<div class="seg">${SEGS[k].map(([v, l]) => `<button data-act="sub" data-v="${v}" aria-pressed="${sub[k] === v}">${l}</button>`).join('')}</div>`;
+
+function dayStrip(sel) {
+  const t = today();
+  let end = addDays(parseYmd(sel), 3);
+  if (ymd(end) > t) end = parseYmd(t);
+  let h = '<div class="strip">';
+  for (let i = 6; i >= 0; i--) {
+    const d = addDays(end, -i), k = ymd(d), ds = dosesFor(k), n = ds.filter((x) => x.taken).length;
+    const st = !ds.length ? '' : n === ds.length ? 'full' : n ? 'part' : 'none';
+    h += `<button class="cal-day ${k === t ? 'today' : ''} ${k === sel ? 'sel' : ''}" data-act="day" data-day="${k}" ${k === sel ? 'aria-current="date"' : ''} aria-label="${fmtLong(k)}${ds.length ? `, ${n} de ${ds.length} tomas` : ''}"><small>${DAYS[d.getDay()]}</small><span>${d.getDate()}</span><span class="dots">${st ? `<i class="${st}"></i>` : ''}</span></button>`;
+  }
+  return h + '</div>';
+}
+
+function histView() {
+  if (!S.meds.length) return segment('meds') + empty('clock', 'Aquí verás qué pastillas tomaste y cuándo.', 'new-med', 'Agregar pastilla');
+  return segment('meds') + `<input type="search" id="histQ" placeholder="Buscar pastilla…" aria-label="Buscar pastilla" value="${esc(hist.q)}">
+    <div class="filters">${[[7, '7 días'], [30, '30 días'], [90, '90 días'], [0, 'Todo']].map(([n, l]) => `<button class="chip ${hist.days === n ? 'accent' : ''}" data-act="hist-days" data-n="${n}" aria-pressed="${hist.days === n}">${l}</button>`).join('')}</div>
+    <div id="histOut">${histResults()}</div>`;
+}
+const histFrom = () => (hist.days ? ymd(addDays(new Date(), 1 - hist.days)) : '');
+function histResults() {
+  const q = norm(hist.q);
+  const rows = S.meds.filter((m) => !q || norm([m.name, m.ingredient, m.doctor].join(' ')).includes(q))
+    .map((m) => ({ m, days: medDays(m, histFrom()), cur: isCurrent(m) }))
+    .filter((r) => r.days.length || r.cur || q || !hist.days)
+    .sort((a, b) => b.cur - a.cur || a.m.name.localeCompare(b.m.name));
+  if (!rows.length) return empty('clock', q ? `No encontré “${esc(hist.q)}”.` : 'Sin registros en este periodo.');
+  let h = `<div class="section-title"><h3>Por pastilla</h3><span>${rows.length}</span></div>`;
+  const byDay = {};
+  for (const { m, days } of rows) {
+    const s = medStats(days), last = logsOf(m).at(-1);
+    for (const d of days) for (const i of d.items) {
+      const b = (byDay[d.date] ||= { taken: [], miss: 0 });
+      i.log ? b.taken.push([i.time, m.name]) : b.miss++;
+    }
+    h += `<button class="card" data-act="med-hist" data-id="${m.id}"><div class="pill-icon">${icon('pill')}</div><div class="grow"><strong>${esc(m.name)}</strong>
+      <span class="muted">${usage(m).text}</span>
+      <div class="chips"><span class="chip ok">${plural(s.taken, 'toma')}</span>${s.pct != null ? `<span class="chip">${s.pct}% cumplido</span>` : ''}${last ? `<span class="chip">Última: ${fmtDate(last.date, { day: 'numeric', month: 'short' })}, ${logTime(last)}</span>` : ''}</div></div></button>`;
+  }
+  const keys = Object.keys(byDay).sort().reverse();
+  if (keys.length) {
+    h += '<div class="section-title"><h3>Por día</h3></div><div class="card"><ul class="list">';
+    for (const k of keys.slice(0, hist.limit)) {
+      const b = byDay[k];
+      h += `<li><button class="day-row" data-act="day" data-day="${k}"><b class="cap">${fmtDate(k, { weekday: 'short', day: 'numeric', month: 'short' })}</b>
+        <span class="grow">${b.taken.sort().map(([t, n]) => `<span class="line">${t} · ${esc(n)}</span>`).join('')}${b.miss ? `<span class="line miss">${b.miss} sin marcar</span>` : ''}</span>${icon('right', 16)}</button></li>`;
+    }
+    h += '</ul></div>';
+    if (keys.length > hist.limit) h += '<button class="btn ghost block" data-act="hist-more">Ver más días</button>';
+  }
+  return h;
+}
+function medHistSheet(m, limit = 60) {
+  const days = medDays(m), s = medStats(days), u = usage(m), last = logsOf(m).at(-1);
+  const row = (l, v) => `<div class="kv"><span>${l}</span><b>${v}</b></div>`;
+  sheet(m.name, `
+    ${row('Periodo', u.text)}
+    ${row('Tomas registradas', s.taken)}
+    ${s.pct != null ? row('Cumplimiento', `${s.pct}% (${s.ok} de ${s.exp})`) : ''}
+    ${last ? row('Última toma', `${fmtDate(last.date)}, ${logTime(last)}`) : ''}
+    ${m.doctor ? row('Recetada por', esc(m.doctor)) : ''}
+    <button class="btn ghost sm" data-act="edit-med" data-id="${m.id}" style="margin-top:10px">Ver o editar pastilla</button>
+    <div class="section-title"><h3>Registro</h3></div>
+    ${days.length ? `<ul class="list">${days.slice(0, limit).map((d) => `<li><button class="day-row" data-act="day" data-day="${d.date}"><b class="cap">${fmtDate(d.date, { weekday: 'short', day: 'numeric', month: 'short', ...(d.date.slice(0, 4) !== today().slice(0, 4) && { year: 'numeric' }) })}</b>
+      <span class="grow chips" style="margin:0">${d.items.map((i) => (i.log ? `<span class="chip ok">${icon('check', 12)} ${i.time}${markedAt(i.log) ? ` (marcada ${markedAt(i.log)})` : ''}</span>` : `<span class="chip warn">${i.time} sin marcar</span>`)).join('')}</span></button></li>`).join('')}</ul>` : '<p class="muted">Aún no hay tomas registradas.</p>'}
+    ${days.length > limit ? `<button class="btn ghost block" data-act="med-hist" data-id="${m.id}" data-n="${limit + 60}">Ver más días</button>` : ''}
+    <p class="hint">Las tomas se cuentan desde que registraste la pastilla en la app.</p>`);
+}
+
+function doctorsView() {
+  if (!S.doctors.length) return segment('citas') + empty('user', 'Guarda a tus doctores una sola vez y sus datos<br>se llenarán solos al crear una cita.', 'new-doctor', 'Agregar doctor');
+  const t = localDT(new Date());
+  return segment('citas') + [...S.doctors].sort((a, b) => a.name.localeCompare(b.name)).map((d) => {
+    const cs = citasOf(d), next = cs.filter((c) => c.datetime >= t).at(-1), last = cs.find((c) => c.datetime < t);
+    const short = { day: 'numeric', month: 'short', year: 'numeric' };
+    return `<button class="card" data-act="edit-doctor" data-id="${d.id}"><div class="pill-icon doc-icon">${icon('steth')}</div><div class="grow"><strong>${esc(d.name)}</strong>
+      <span class="muted">${esc([d.specialty, d.place].filter(Boolean).join(' · ') || 'Agrega su especialidad')}</span>
+      ${next || last ? `<div class="chips">${next ? `<span class="chip cita">Próxima: ${fmtDate(next.datetime, short)}</span>` : ''}${last ? `<span class="chip">Última: ${fmtDate(last.datetime, short)}</span>` : ''}</div>` : ''}</div></button>`;
+  }).join('');
+}
 
 function render() {
   $('#view').innerHTML = VIEWS[tab]();
@@ -290,10 +495,10 @@ function render() {
   for (const b of document.querySelectorAll('#tabs button')) {
     if (b.dataset.tab === tab) b.setAttribute('aria-current', 'page'); else b.removeAttribute('aria-current');
   }
-  $('#fab').hidden = false;
+  $('#fab').hidden = tab === 'meds' && sub.meds === 'hist';
 }
 function go(t) {
-  tab = t; history.replaceState(null, '', '#' + t); render(); window.scrollTo(0, 0);
+  tab = t; day = null; history.replaceState(null, '', '#' + t); render(); window.scrollTo(0, 0);
 }
 
 /* =========================================================
@@ -322,7 +527,26 @@ function closeSheet(silent) {
 const field = (label, input, hint) => `<div class="field"><label>${label}</label>${input}${hint ? `<p class="hint">${hint}</p>` : ''}</div>`;
 const actions = (isNew) => `<div class="actions">${!isNew ? '<button type="button" class="btn ghost danger" data-act="del">Eliminar</button>' : ''}<button class="btn primary" type="submit">Guardar</button></div>`;
 const val = (fd, k) => (fd.get(k) ?? '').toString().trim();
-const docList = () => `<datalist id="docs">${[...new Set([...S.citas.map((c) => c.doctor), ...S.meds.map((m) => m.doctor), ...S.exams.map((e) => e.orderedBy)].filter(Boolean))].map((d) => `<option value="${esc(d)}">`).join('')}</datalist>`;
+const specList = () => `<datalist id="specs">${[...new Set([...SPECIALTIES, ...S.doctors.map((d) => d.specialty)].filter(Boolean))].map((x) => `<option value="${esc(x)}">`).join('')}</datalist>`;
+const doctorInput = (name, value, attrs = '') => `<input name="${name}" id="docIn" ${attrs} value="${esc(value)}" placeholder="Nombre o especialidad"><div class="chips picks" id="docPicks"></div>`;
+/** Sugiere doctores del catálogo mientras se escribe (por nombre o especialidad). */
+function mountDoctor(root, onPick) {
+  const inp = $('#docIn', root), box = $('#docPicks', root);
+  const uses = new Map(S.doctors.map((d) => [d.id, citasOf(d).length]));
+  const draw = () => {
+    const q = norm(inp.value);
+    const list = findDoctor(inp.value) ? [] : S.doctors.filter((d) => !q || norm(`${d.name} ${d.specialty}`).includes(q))
+      .sort((a, b) => uses.get(b.id) - uses.get(a.id) || a.name.localeCompare(b.name)).slice(0, 6);
+    box.innerHTML = list.map((d) => `<button type="button" class="chip cita" data-doc="${d.id}">${esc(d.name)}${d.specialty ? ' · ' + esc(d.specialty) : ''}</button>`).join('');
+  };
+  inp.addEventListener('input', () => { draw(); const d = findDoctor(inp.value); if (d) onPick?.(d); });
+  box.addEventListener('click', (e) => {
+    const d = S.doctors.find((x) => x.id === e.target.closest('[data-doc]')?.dataset.doc);
+    if (!d) return;
+    inp.value = d.name; inp.blur(); draw(); onPick?.(d);
+  });
+  draw();
+}
 const citaOptions = (sel) => `<option value="">— Ninguna —</option>` + [...S.citas].sort((a, b) => b.datetime.localeCompare(a.datetime)).map((c) => `<option value="${c.id}" ${c.id === sel ? 'selected' : ''}>${esc(fmtDate(c.datetime))} · ${esc(c.doctor)}</option>`).join('');
 
 /* ---------- Adjuntos (fotos / PDF) ---------- */
@@ -406,27 +630,36 @@ function medForm(m0 = {}, preset = {}) {
       <p class="hint">Si no marcas ninguno, es todos los días.</p></fieldset>
     <div class="row">${field('Desde', `<input type="date" name="startDate" value="${esc(m.startDate)}">`)}${field('Hasta (opcional)', `<input type="date" name="endDate" value="${esc(m.endDate)}">`)}</div>
     <label class="switch"><input type="checkbox" name="prescribed" id="prescribed" ${m.prescribed ? 'checked' : ''}><span>Recetado por un doctor</span></label>
-    <div class="presc">${field('Doctor', `<input name="doctor" list="docs" value="${esc(m.doctor)}" placeholder="Dr./Dra.">${docList()}`)}
+    <div class="presc">${field('Doctor', doctorInput('doctor', m.doctor))}
       ${S.citas.length ? field('Cita donde se recetó', `<select name="appointmentId">${citaOptions(m.appointmentId)}</select>`) : ''}</div>
     <div class="row">${field('Unidades disponibles', `<input type="number" name="stock" min="0" inputmode="numeric" value="${esc(m.stock)}">`, 'Baja 1 por cada toma')}
       ${field('Avisarme al quedar', `<input type="number" name="refillAt" min="0" inputmode="numeric" value="${esc(m.refillAt)}" placeholder="Auto">`)}</div>
     ${field('Principio activo (opcional)', `<input name="ingredient" value="${esc(m.ingredient)}" placeholder="Ej. losartan potassium">`, 'Mejora la revisión de interacciones (mejor en inglés o genérico).')}
     ${field('Notas', `<textarea name="notes" placeholder="Ej. Tomar con comida">${esc(m.notes)}</textarea>`)}
     <label class="switch"><input type="checkbox" name="active" ${m.active ? 'checked' : ''}><span>Lo estoy tomando actualmente</span></label>
+    ${isNew ? '' : '<p class="hint" style="margin-top:-8px">Si dejas de tomarla, apaga esta opción: así conservas su historial. “Eliminar” también borra sus tomas.</p>'}
     ${actions(isNew)}</form>`;
   sheet(isNew ? 'Nueva pastilla' : 'Editar pastilla', html, (root) => {
     const f = $('#f', root);
+    mountDoctor(root);
     f.onsubmit = async (e) => {
       e.preventDefault();
       const fd = new FormData(f);
       const rec = {
-        ...m, name: val(fd, 'name'), dose: val(fd, 'dose'), ingredient: val(fd, 'ingredient'), notes: val(fd, 'notes'),
+        ...m, createdAt: isNew ? today() : m.createdAt, name: val(fd, 'name'), dose: val(fd, 'dose'), ingredient: val(fd, 'ingredient'), notes: val(fd, 'notes'),
         times: [...new Set(fd.getAll('time').filter(Boolean))].sort(), days: fd.getAll('day').map(Number),
         startDate: val(fd, 'startDate'), endDate: val(fd, 'endDate'), prescribed: fd.has('prescribed'),
         doctor: fd.has('prescribed') ? val(fd, 'doctor') : '', appointmentId: fd.has('prescribed') ? val(fd, 'appointmentId') : '',
         stock: val(fd, 'stock'), refillAt: val(fd, 'refillAt'), active: fd.has('active'), updatedAt: Date.now(),
       };
+      // Si cambia el horario o se suspende, guarda cómo era hasta ayer.
+      const plan = (x) => JSON.stringify([x.times || [], [...(x.days || [])].sort(), !!x.active]);
+      const last = m.past?.at(-1);
+      if (!isNew && m.createdAt !== today() && plan(m) !== plan(rec) && !(last && last.until >= yesterday())) {
+        rec.past = [...(m.past || []), { until: yesterday(), times: m.times || [], days: m.days || [], active: !!m.active }];
+      }
       await db.put('meds', rec); upsert(S.meds, rec);
+      await ensureDoctor(rec.doctor);
       closeSheet(); toast('Pastilla guardada'); render();
     };
     ctx.onDelete = async () => {
@@ -445,10 +678,10 @@ function citaForm(c0 = {}, preset = {}) {
   const c = { id: uid(), doctor: '', specialty: '', datetime: localDT(nextHour), place: '', reason: '', summary: '', instructions: '', nextSteps: '', attachments: [], ...c0, ...preset };
   const linked = S.meds.filter((m) => m.appointmentId === c.id);
   const html = `<form id="f" class="form" autocomplete="off">
-    ${field('Doctor *', `<input name="doctor" list="docs" required value="${esc(c.doctor)}" placeholder="Dra. Pérez">${docList()}`)}
-    <div class="row">${field('Especialidad', `<input name="specialty" value="${esc(c.specialty)}" placeholder="Cardiología">`)}
-      ${field('Fecha y hora *', `<input type="datetime-local" name="datetime" required value="${esc(c.datetime)}">`)}</div>
-    ${field('Lugar', `<input name="place" value="${esc(c.place)}" placeholder="Clínica, dirección">`)}
+    ${field('Doctor *', doctorInput('doctor', c.doctor, 'required'))}
+    <div class="row">${field('Especialidad', `<input name="specialty" list="specs" value="${esc(c.specialty)}" placeholder="Cardiología">${specList()}`)}
+      ${field('Lugar', `<input name="place" value="${esc(c.place)}" placeholder="Clínica">`)}</div>
+    ${field('Fecha y hora *', `<input type="datetime-local" name="datetime" required value="${esc(c.datetime)}">`)}
     ${field('Motivo / preguntas para el doctor', `<textarea name="reason" placeholder="Síntomas, dudas que quieres preguntar…">${esc(c.reason)}</textarea>`)}
     ${field('Resumen de la cita', `<textarea name="summary" placeholder="¿Qué te dijo el doctor? Diagnóstico…">${esc(c.summary)}</textarea>`)}
     ${field('Indicaciones / tratamiento', `<textarea name="instructions" placeholder="Dieta, reposo, ejercicios…">${esc(c.instructions)}</textarea>`)}
@@ -462,11 +695,17 @@ function citaForm(c0 = {}, preset = {}) {
   sheet(isNew ? 'Nueva cita' : 'Cita', html, (root) => {
     const f = $('#f', root);
     mountAttach(root, c.attachments);
+    // Al elegir doctor se llenan especialidad y lugar, sin borrar lo que se escribió a mano.
+    const auto = { specialty: findDoctor(c.doctor)?.specialty || '', place: findDoctor(c.doctor)?.place || '' };
+    const fill = (d) => { for (const k of ['specialty', 'place']) { const i = f.elements[k]; if (!i.value.trim() || i.value === auto[k]) i.value = auto[k] = d[k] || ''; } };
+    mountDoctor(root, fill);
+    if (isNew && findDoctor(c.doctor)) fill(findDoctor(c.doctor));
     f.onsubmit = async (e) => {
       e.preventDefault();
       const fd = new FormData(f);
       const rec = { ...c, ...Object.fromEntries(['doctor', 'specialty', 'datetime', 'place', 'reason', 'summary', 'instructions', 'nextSteps'].map((k) => [k, val(fd, k)])), attachments: await commitAttach(), updatedAt: Date.now() };
       await db.put('appointments', rec); upsert(S.citas, rec);
+      await ensureDoctor(rec.doctor, rec);
       const after = ctx.after;
       closeSheet(); render();
       if (after) after(rec); else toast('Cita guardada');
@@ -488,7 +727,7 @@ function examForm(e0 = {}, preset = {}) {
     <div class="row">${field('Fecha y hora *', `<input type="datetime-local" name="datetime" required value="${esc(e.datetime)}">`)}
       ${field('Estado', `<select name="status">${Object.entries(EXAM_STATUS).map(([k, [l]]) => `<option value="${k}" ${k === e.status ? 'selected' : ''}>${l}</option>`).join('')}</select>`)}</div>
     ${field('Laboratorio / lugar', `<input name="lab" value="${esc(e.lab)}">`)}
-    <div class="row">${field('Ordenado por', `<input name="orderedBy" list="docs" value="${esc(e.orderedBy)}">${docList()}`)}
+    <div class="row">${field('Ordenado por', doctorInput('orderedBy', e.orderedBy))}
       ${field('Cita relacionada', `<select name="appointmentId">${citaOptions(e.appointmentId)}</select>`)}</div>
     ${field('Resultados', `<textarea name="results" placeholder="Ej. Glucosa 98 mg/dL (normal), Colesterol 230 (alto)…">${esc(e.results)}</textarea>`)}
     ${attachBlock()}
@@ -497,12 +736,14 @@ function examForm(e0 = {}, preset = {}) {
   sheet(isNew ? 'Nuevo examen' : 'Examen', html, (root) => {
     const f = $('#f', root);
     mountAttach(root, e.attachments);
+    mountDoctor(root);
     f.onsubmit = async (ev) => {
       ev.preventDefault();
       const fd = new FormData(f);
       const rec = { ...e, ...Object.fromEntries(['name', 'datetime', 'status', 'lab', 'orderedBy', 'appointmentId', 'results', 'notes'].map((k) => [k, val(fd, k)])), attachments: await commitAttach(), updatedAt: Date.now() };
       if (rec.status === 'programado' && (rec.results || rec.attachments.length) && rec.datetime < localDT(new Date())) rec.status = 'resultados';
       await db.put('exams', rec); upsert(S.exams, rec);
+      await ensureDoctor(rec.orderedBy);
       closeSheet(); toast('Examen guardado'); render();
     };
     ctx.onDelete = async () => {
@@ -510,6 +751,56 @@ function examForm(e0 = {}, preset = {}) {
       await db.del('exams', e.id); S.exams = S.exams.filter((x) => x.id !== e.id);
       closeSheet(); toast('Examen eliminado'); render();
     };
+  });
+}
+
+/* ---------- Formulario: doctor ---------- */
+function doctorForm(d0 = {}) {
+  const isNew = !d0.id;
+  const d = { id: uid(), name: '', specialty: '', place: '', phone: '', notes: '', ...d0 };
+  const cs = isNew ? [] : citasOf(d), tel = d.phone.replace(/[^\d+]/g, '');
+  sheet(isNew ? 'Nuevo doctor' : 'Doctor', `<form id="f" class="form" autocomplete="off">
+    ${field('Nombre *', `<input name="name" required value="${esc(d.name)}" placeholder="Dra. Pérez">`)}
+    ${field('Especialidad', `<input name="specialty" list="specs" value="${esc(d.specialty)}" placeholder="Cardiología">${specList()}`)}
+    ${field('Clínica o lugar', `<input name="place" value="${esc(d.place)}" placeholder="Clínica, dirección">`)}
+    ${field('Teléfono', `<input type="tel" name="phone" value="${esc(d.phone)}">`)}
+    ${field('Notas', `<textarea name="notes" placeholder="Ej. Atiende martes y jueves">${esc(d.notes)}</textarea>`)}
+    <div class="chips">${tel ? `<a class="btn ghost sm" href="tel:${tel}">${icon('phone', 16)} Llamar</a>` : ''}
+      <button type="button" class="btn ghost sm" data-act="doctor-cita">${icon('plus', 16)} Nueva cita con este doctor</button></div>
+    ${actions(isNew)}</form>
+    ${cs.length ? `<div class="section-title"><h3>Citas</h3><span>${cs.length}</span></div>${cs.map((c) => eventCard(events().find((e) => e.id === c.id))).join('')}` : ''}`, (root) => {
+    const f = $('#f', root);
+    f.onsubmit = async (e) => {
+      e.preventDefault();
+      const fd = new FormData(f), after = ctx.after;
+      ctx.after = null;
+      const rec = { ...d, ...Object.fromEntries(['name', 'specialty', 'place', 'phone', 'notes'].map((k) => [k, val(fd, k)])) };
+      const same = findDoctor(rec.name);
+      if (!norm(rec.name)) return toast('Escribe el nombre del doctor');
+      if (same && same.id !== rec.id) return toast('Ese doctor ya está en tu catálogo');
+      // Si cambia el nombre, se actualiza donde ya se usaba.
+      if (!isNew && rec.name !== d.name) {
+        for (const [store, arr, k] of [['appointments', S.citas, 'doctor'], ['meds', S.meds, 'doctor'], ['exams', S.exams, 'orderedBy']]) {
+          for (const r of arr) if (norm(r[k]) === norm(d.name)) { r[k] = rec.name; await db.put(store, r); }
+        }
+      }
+      await db.put('doctors', rec); upsert(S.doctors, rec);
+      closeSheet(); render();
+      if (after) after(rec); else toast('Doctor guardado');
+    };
+    ctx.onDelete = async () => {
+      await db.del('doctors', d.id); S.doctors = S.doctors.filter((x) => x.id !== d.id);
+      closeSheet(); toast('Doctor eliminado del catálogo'); render();
+    };
+  });
+}
+
+/* ---------- Toma "según necesidad" en un día anterior ---------- */
+function prnSheet(m, date) {
+  sheet(m.name, `<form id="f" class="form"><p class="muted cap" style="margin:0">${fmtLong(date)}</p>
+    ${field('¿A qué hora la tomaste?', '<input type="time" name="t" value="12:00" required>')}
+    <div class="actions"><button class="btn primary" type="submit">Registrar</button></div></form>`, (root) => {
+    $('#f', root).onsubmit = async (e) => { e.preventDefault(); const t = e.target.elements.t.value; closeSheet(); await logPrn(m.id, date, t); };
   });
 }
 
@@ -681,7 +972,7 @@ async function exportBackup() {
   const settings = (await db.all('settings')).filter((s) => !s.id.startsWith('fda:'));
   const data = {
     app: 'mi-salud', version: 1, exportedAt: new Date().toISOString(),
-    meds: S.meds, doses: [...S.doses.values()], appointments: S.citas, exams: S.exams, settings,
+    meds: S.meds, doses: [...S.doses.values()], appointments: S.citas, exams: S.exams, doctors: S.doctors, settings,
     files: await Promise.all(files.map(async (f) => ({ id: f.id, name: f.name, type: f.type, data: await blobToDataURL(f.blob) }))),
   };
   download(`mi-salud-respaldo-${today()}.json`, JSON.stringify(data), 'application/json');
@@ -692,7 +983,7 @@ async function importBackup(file) {
   const data = JSON.parse(await file.text());
   if (data.app !== 'mi-salud') throw new Error('no es un respaldo de Mi Salud');
   for (const s of STORES) await db.clear(s);
-  for (const s of ['meds', 'doses', 'appointments', 'exams', 'settings']) for (const r of data[s] || []) await db.put(s, r);
+  for (const s of ['meds', 'doses', 'appointments', 'exams', 'doctors', 'settings']) for (const r of data[s] || []) await db.put(s, r);
   for (const f of data.files || []) await db.put('files', { id: f.id, name: f.name, type: f.type, blob: await (await fetch(f.data)).blob() });
   await load();
 }
@@ -751,7 +1042,7 @@ document.addEventListener('click', async (e) => {
   switch (act) {
     case 'tab': closeSheet(); go(el.dataset.tab); break;
     case 'close': closeSheet(); break;
-    case 'add': ({ meds: () => medForm(), citas: () => citaForm(), exams: () => examForm() }[tab] || addChooser)(); break;
+    case 'add': ({ meds: () => medForm(), citas: () => (sub.citas === 'docs' ? doctorForm() : citaForm()), exams: () => examForm() }[tab] || addChooser)(); break;
     case 'new-med': medForm(); break;
     case 'new-cita': citaForm({}, el.dataset.day ? { datetime: el.dataset.day + 'T09:00' } : {}); break;
     case 'new-exam': examForm({}, el.dataset.day ? { datetime: el.dataset.day + 'T07:00' } : {}); break;
@@ -759,7 +1050,25 @@ document.addEventListener('click', async (e) => {
     case 'edit-cita': citaForm(find(S.citas)); break;
     case 'edit-exam': examForm(find(S.exams)); break;
     case 'take': toggleDose(id); break;
-    case 'prn': logPrn(id); break;
+    case 'prn': day && day < today() ? prnSheet(find(S.meds), day) : logPrn(id); break;
+    case 'rm-prn':
+      if (!el.dataset.armed) { el.dataset.armed = '1'; el.className = 'chip warn'; toast('Toca otra vez para quitar esa toma'); }
+      else { await toggleDose(id); toast('Toma eliminada'); }
+      break;
+    case 'day': {
+      const d = el.dataset.day;
+      closeSheet(); if (tab !== 'hoy') go('hoy');
+      day = d && d < today() ? d : null;
+      render(); window.scrollTo(0, 0); break;
+    }
+    case 'sub': sub[tab] = el.dataset.v; render(); window.scrollTo(0, 0); break;
+    case 'open-hist': sub.meds = 'hist'; go('meds'); break;
+    case 'hist-days': hist.days = Number(el.dataset.n); hist.limit = 30; render(); break;
+    case 'hist-more': hist.limit += 30; $('#histOut').innerHTML = histResults(); break;
+    case 'med-hist': medHistSheet(find(S.meds), Number(el.dataset.n) || 60); break;
+    case 'new-doctor': doctorForm(); break;
+    case 'edit-doctor': doctorForm(find(S.doctors)); break;
+    case 'doctor-cita': ctx.after = (d) => citaForm({}, { doctor: d.name }); $('#f').requestSubmit(); break;
     case 'add-time': $('#times').insertAdjacentHTML('beforeend', timeRow('')); $('#times').lastElementChild.querySelector('input').focus(); break;
     case 'rm-time': el.parentElement.remove(); break;
     case 'cita-add-med': ctx.after = (c) => medForm({}, { prescribed: true, doctor: c.doctor, appointmentId: c.id }); $('#f').requestSubmit(); break;
@@ -796,6 +1105,11 @@ document.addEventListener('click', async (e) => {
     case 'backup': exportBackup(); break;
     case 'notify': enableNotify(); break;
   }
+});
+document.addEventListener('input', (e) => {
+  if (e.target.id !== 'histQ') return;
+  hist.q = e.target.value; hist.limit = 30;
+  $('#histOut').innerHTML = histResults();
 });
 document.addEventListener('keydown', (e) => {
   if (e.key !== 'Escape') return;
